@@ -2,6 +2,9 @@
 
 Minimal GTK4 time tracking app for elementaryOS. Stays small so you can keep it on screen all day.
 
+<img width="294" height="221" alt="Screenshot from 2026-06-23 13 57 06" src="https://github.com/user-attachments/assets/940b255b-4933-4171-888b-fc6f6836314f" />
+
+
 ## Requirements
 
 - Python 3.12+
