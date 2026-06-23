@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Time Tracker
+Comment=Minimal activity time tracker
+Exec=python3 /home/sander/.local/bin/timetracker
+Icon=appointment-new
+Type=Application
+Categories=Utility;
+StartupNotify=false
