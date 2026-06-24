@@ -344,28 +344,119 @@ class TimeTracker(Gtk.Application):
         win.present()
 
     def _on_right_click(self, gesture, n, x, y, index):
-        name = self.activities[index]["name"]
-        dlg = Gtk.AlertDialog()
-        dlg.set_message(f'Remove "{name}"?')
-        dlg.set_buttons(["Cancel", "Remove"])
-        dlg.set_cancel_button(0)
-        dlg.set_default_button(1)
+        widget = gesture.get_widget()
+        popover = Gtk.Popover()
+        popover.set_parent(widget)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
 
-        def on_done(d, result):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        edit_btn = Gtk.Button(label="Edit time")
+        edit_btn.add_css_class("flat")
+        remove_btn = Gtk.Button(label="Remove")
+        remove_btn.add_css_class("flat")
+        remove_btn.add_css_class("destructive-action")
+        box.append(edit_btn)
+        box.append(remove_btn)
+        popover.set_child(box)
+
+        def on_edit(_):
+            popover.popdown()
+            self._edit_time(widget, index)
+
+        def on_remove(_):
+            popover.popdown()
+            name = self.activities[index]["name"]
+            dlg = Gtk.AlertDialog()
+            dlg.set_message(f'Remove "{name}"?')
+            dlg.set_buttons(["Cancel", "Remove"])
+            dlg.set_cancel_button(0)
+            dlg.set_default_button(1)
+
+            def on_done(d, result):
+                try:
+                    if d.choose_finish(result) == 1:
+                        if self.active_index == index:
+                            self.active_index = None
+                            self.active_start = None
+                        elif self.active_index is not None and self.active_index > index:
+                            self.active_index -= 1
+                        del self.activities[index]
+                        self._rebuild_list()
+                        self._save()
+                except GLib.Error:
+                    pass
+
+            dlg.choose(self.window, None, on_done)
+
+        edit_btn.connect("clicked", on_edit)
+        remove_btn.connect("clicked", on_remove)
+        popover.popup()
+
+    def _edit_time(self, parent_widget, index):
+        activity = self.activities[index]
+        if index == self.active_index and self.active_start is not None:
+            elapsed = int((datetime.now() - self.active_start).total_seconds())
+            current = activity["seconds"] + elapsed
+        else:
+            current = activity["seconds"]
+
+        popover = Gtk.Popover()
+        popover.set_parent(parent_widget)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+        h, m, s = current // 3600, (current % 3600) // 60, current % 60
+        entry = Gtk.Entry(text=f"{h}:{m:02d}:{s:02d}")
+        entry.set_placeholder_text("H:MM:SS")
+        box.append(entry)
+
+        btn_row = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="Cancel")
+        save_btn = Gtk.Button(label="Save")
+        save_btn.add_css_class("suggested-action")
+        btn_row.append(cancel_btn)
+        btn_row.append(save_btn)
+        box.append(btn_row)
+
+        popover.set_child(box)
+
+        def do_save():
+            parts = entry.get_text().strip().split(":")
             try:
-                if d.choose_finish(result) == 1:
-                    if self.active_index == index:
-                        self.active_index = None
-                        self.active_start = None
-                    elif self.active_index is not None and self.active_index > index:
-                        self.active_index -= 1
-                    del self.activities[index]
-                    self._rebuild_list()
-                    self._save()
-            except GLib.Error:
-                pass
+                if len(parts) == 2:
+                    new_secs = int(parts[0]) * 3600 + int(parts[1]) * 60
+                elif len(parts) == 3:
+                    new_secs = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+                else:
+                    return
+            except ValueError:
+                return
+            new_secs = max(0, new_secs)
+            if index == self.active_index:
+                self._pause(index)
+                self.activities[index]["seconds"] = new_secs
+                self._start(index)
+            else:
+                self.activities[index]["seconds"] = new_secs
+            self._rebuild_list()
+            self._save()
+            popover.popdown()
 
-        dlg.choose(self.window, None, on_done)
+        save_btn.connect("clicked", lambda _: do_save())
+        cancel_btn.connect("clicked", lambda _: popover.popdown())
+        entry.connect("activate", lambda _: do_save())
+        popover.popup()
 
     def _do_archive(self, *_):
         if self.active_index is not None:
