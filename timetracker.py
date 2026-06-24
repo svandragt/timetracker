@@ -33,6 +33,21 @@ CSS = """
 .activity-btn.active .time-label {
     opacity: 1;
 }
+.mini-activity-btn {
+    padding: 3px 8px;
+    border-radius: 4px;
+}
+.mini-activity-btn.active {
+    background-color: @accent_color;
+    color: @accent_fg_color;
+}
+.mini-activity-btn.active label {
+    color: @accent_fg_color;
+}
+.mini-bar {
+    background-color: @headerbar_bg_color;
+    border-bottom: 1px solid @borders;
+}
 """
 
 
@@ -57,6 +72,11 @@ class TimeTracker(Gtk.Application):
         self.config = dict(DEFAULT_CONFIG)
         self.row_buttons = []
         self.row_time_labels = []
+        self.archive_btn = None
+        self.add_btn = None
+        self.mini_activity_box = None
+        self.mini_row_buttons = []
+        self.main_body = None
 
     def do_activate(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -66,6 +86,12 @@ class TimeTracker(Gtk.Application):
         self._build_window()
         self._schedule_work_events()
         GLib.timeout_add_seconds(1, self._tick)
+
+        action = Gio.SimpleAction.new("toggle-mini", None)
+        action.connect("activate", lambda *_: self._toggle_mini())
+        self.add_action(action)
+        self.set_accels_for_action("app.toggle-mini", ["<Control>m"])
+
         self.window.present()
 
     def _load(self):
@@ -75,6 +101,7 @@ class TimeTracker(Gtk.Application):
             self.activities = data.get("activities", [])
         for a in self.activities:
             a.setdefault("seconds", 0)
+        self.config["mini_mode"] = False  # always start in normal mode
 
     def _save(self):
         self.config["activities"] = self.activities
@@ -86,35 +113,69 @@ class TimeTracker(Gtk.Application):
         self.window.set_default_size(240, -1)
         self.window.set_resizable(False)
 
+        # Normal header bar
         header = Gtk.HeaderBar()
         header.set_show_title_buttons(False)
-
         gear = Gtk.Button(icon_name="preferences-system-symbolic")
         gear.add_css_class("flat")
         gear.connect("clicked", self._show_prefs)
         header.pack_start(gear)
-
-        archive = Gtk.Button(label="Archive")
-        archive.add_css_class("suggested-action")
-        archive.connect("clicked", self._do_archive)
-        header.pack_end(archive)
-
+        self.archive_btn = Gtk.Button(label="Archive")
+        self.archive_btn.add_css_class("suggested-action")
+        self.archive_btn.connect("clicked", self._do_archive)
+        header.pack_end(self.archive_btn)
         self.window.set_titlebar(header)
 
-        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        # Mini bar — a draggable horizontal strip replacing the whole window in mini mode
+        mini_inner = Gtk.Box(spacing=4)
+        mini_inner.add_css_class("mini-bar")
+        mini_inner.set_margin_start(4)
+        mini_inner.set_margin_end(4)
+        mini_inner.set_margin_top(4)
+        mini_inner.set_margin_bottom(4)
 
+        mini_gear = Gtk.Button(icon_name="preferences-system-symbolic")
+        mini_gear.add_css_class("flat")
+        mini_gear.connect("clicked", self._show_prefs)
+        mini_inner.append(mini_gear)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        sep.set_margin_start(2)
+        sep.set_margin_end(2)
+        mini_inner.append(sep)
+
+        self.mini_activity_box = Gtk.Box(spacing=2)
+        mini_inner.append(self.mini_activity_box)
+
+        filler = Gtk.Box()
+        filler.set_hexpand(True)
+        mini_inner.append(filler)
+
+        close_btn = Gtk.Button(icon_name="window-close-symbolic")
+        close_btn.add_css_class("flat")
+        close_btn.connect("clicked", lambda _: self._toggle_mini())
+        mini_inner.append(close_btn)
+
+        self.mini_bar = Gtk.WindowHandle()
+        self.mini_bar.set_child(mini_inner)
+        self.mini_bar.set_visible(False)
+
+        # Main body
+        self.main_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.list_box = Gtk.ListBox()
         self.list_box.set_selection_mode(Gtk.SelectionMode.NONE)
         self.list_box.add_css_class("boxed-list")
-        outer.append(self.list_box)
+        self.main_body.append(self.list_box)
+        self.add_btn = Gtk.Button(label="+ Add activity")
+        self.add_btn.add_css_class("flat")
+        self.add_btn.set_margin_top(4)
+        self.add_btn.set_margin_bottom(4)
+        self.add_btn.connect("clicked", self._add_activity)
+        self.main_body.append(self.add_btn)
 
-        add_btn = Gtk.Button(label="+ Add activity")
-        add_btn.add_css_class("flat")
-        add_btn.set_margin_top(4)
-        add_btn.set_margin_bottom(4)
-        add_btn.connect("clicked", self._add_activity)
-        outer.append(add_btn)
-
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.append(self.mini_bar)
+        outer.append(self.main_body)
         self.window.set_child(outer)
 
         provider = Gtk.CssProvider()
@@ -124,6 +185,24 @@ class TimeTracker(Gtk.Application):
         )
 
         self._rebuild_list()
+        self._apply_mini_mode()
+
+    def _toggle_mini(self):
+        self.config["mini_mode"] = not self.config.get("mini_mode", False)
+        self._save()
+        self._rebuild_list()
+        self._apply_mini_mode()
+
+    def _apply_mini_mode(self):
+        mini = self.config.get("mini_mode", False)
+        self.window.set_decorated(not mini)
+        self.mini_bar.set_visible(mini)
+        self.main_body.set_visible(not mini)
+        if not mini:
+            self.window.set_default_size(240, -1)
+            self.window.set_size_request(240, -1)
+        else:
+            self.window.set_size_request(-1, -1)
 
     def _rebuild_list(self):
         while (c := self.list_box.get_first_child()):
@@ -132,6 +211,21 @@ class TimeTracker(Gtk.Application):
         self.row_time_labels = []
         for i, a in enumerate(self.activities):
             self.list_box.append(self._make_row(i, a))
+        self._rebuild_mini_bar()
+
+    def _rebuild_mini_bar(self):
+        while (c := self.mini_activity_box.get_first_child()):
+            self.mini_activity_box.remove(c)
+        self.mini_row_buttons = []
+        for i, a in enumerate(self.activities):
+            btn = Gtk.Button(label=a["name"])
+            btn.add_css_class("flat")
+            btn.add_css_class("mini-activity-btn")
+            if i == self.active_index:
+                btn.add_css_class("active")
+            btn.connect("clicked", self._on_click, i)
+            self.mini_activity_box.append(btn)
+            self.mini_row_buttons.append(btn)
 
     def _make_row(self, index, activity):
         row = Gtk.ListBoxRow()
@@ -194,6 +288,11 @@ class TimeTracker(Gtk.Application):
 
     def _update_styles(self):
         for i, btn in enumerate(self.row_buttons):
+            if i == self.active_index:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+        for i, btn in enumerate(self.mini_row_buttons):
             if i == self.active_index:
                 btn.add_css_class("active")
             else:
@@ -287,10 +386,9 @@ class TimeTracker(Gtk.Application):
         self._save()
         Gio.AppInfo.launch_default_for_uri(DATA_DIR.as_uri(), None)
 
-    def _show_prefs(self, *_):
-        win = Gtk.Window(title="Working Hours", transient_for=self.window, modal=True)
-        win.set_default_size(200, -1)
-        win.set_resizable(False)
+    def _show_prefs(self, btn, *_):
+        popover = Gtk.Popover()
+        popover.set_parent(btn)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(12)
@@ -310,6 +408,15 @@ class TimeTracker(Gtk.Application):
         start_e = labeled_entry("Start:", self.config.get("work_start", "09:00"))
         end_e = labeled_entry("End:", self.config.get("work_end", "17:30"))
 
+        mini_row = Gtk.Box(spacing=8)
+        mini_row.append(Gtk.Label(label="Mini mode:"))
+        mini_switch = Gtk.Switch()
+        mini_switch.set_active(self.config.get("mini_mode", False))
+        mini_switch.set_halign(Gtk.Align.END)
+        mini_switch.set_hexpand(True)
+        mini_row.append(mini_switch)
+        box.append(mini_row)
+
         btn_row = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         cancel_btn = Gtk.Button(label="Cancel")
         save_btn = Gtk.Button(label="Save")
@@ -318,18 +425,21 @@ class TimeTracker(Gtk.Application):
         btn_row.append(save_btn)
         box.append(btn_row)
 
-        win.set_child(box)
+        popover.set_child(box)
 
         def do_save():
             self.config["work_start"] = start_e.get_text().strip()
             self.config["work_end"] = end_e.get_text().strip()
+            self.config["mini_mode"] = mini_switch.get_active()
             self._save()
             self._schedule_work_events()
-            win.destroy()
+            self._rebuild_list()
+            self._apply_mini_mode()
+            popover.popdown()
 
         save_btn.connect("clicked", lambda _: do_save())
-        cancel_btn.connect("clicked", lambda _: win.destroy())
-        win.present()
+        cancel_btn.connect("clicked", lambda _: popover.popdown())
+        popover.popup()
 
     def _schedule_work_events(self):
         now = datetime.now()
