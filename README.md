@@ -44,6 +44,12 @@ Copies the script to `~/.local/bin/timetracker` and registers a `.desktop` entry
 | Remove activity | Right-click an activity |
 | Archive day | Click **Archive** |
 | Set working hours | Click the gear icon |
+| Mini mode | Ctrl+M |
+| Edit time | Right-click an activity → Edit time |
+
+## Auto-pause on lock / sleep
+
+The timer pauses automatically when the screen locks or the computer sleeps, and resumes when you unlock or wake. A desktop notification confirms the resume. Time spent locked or asleep is never counted.
 
 ## Working hours
 
