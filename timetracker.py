@@ -77,6 +77,7 @@ class TimeTracker(Gtk.Application):
         self.mini_activity_box = None
         self.mini_row_buttons = []
         self.main_body = None
+        self._paused_by_system = None
 
     def do_activate(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -86,6 +87,7 @@ class TimeTracker(Gtk.Application):
         self._build_window()
         self._schedule_work_events()
         GLib.timeout_add_seconds(1, self._tick)
+        self._watch_system_idle()
 
         action = Gio.SimpleAction.new("toggle-mini", None)
         action.connect("activate", lambda *_: self._toggle_mini())
@@ -93,6 +95,78 @@ class TimeTracker(Gtk.Application):
         self.set_accels_for_action("app.toggle-mini", ["<Control>m"])
 
         self.window.present()
+
+    def _watch_system_idle(self):
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+        # PrepareForSleep(before: bool) — before=True means going to sleep
+        bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_prepare_for_sleep,
+        )
+
+        # Session Lock / Unlock
+        try:
+            session_path = bus.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "GetSessionByPID",
+                GLib.Variant("(u)", (GLib.get_monotonic_time() and __import__("os").getpid(),)),
+                GLib.VariantType("(o)"),
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            ).get_child_value(0).get_string()
+        except Exception:
+            session_path = None
+
+        if session_path:
+            for signal in ("Lock", "Unlock"):
+                bus.signal_subscribe(
+                    "org.freedesktop.login1",
+                    "org.freedesktop.login1.Session",
+                    signal,
+                    session_path,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_session_lock if signal == "Lock" else self._on_session_unlock,
+                )
+
+    def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params, *_):
+        going_to_sleep = params.get_child_value(0).get_boolean()
+        if going_to_sleep:
+            self._auto_pause()
+        else:
+            self._auto_resume()
+
+    def _on_session_lock(self, *_):
+        self._auto_pause()
+
+    def _on_session_unlock(self, *_):
+        self._auto_resume()
+
+    def _auto_pause(self):
+        if self.active_index is not None:
+            self._paused_by_system = self.active_index
+            self._pause(self.active_index)
+            self._update_styles()
+            self._save()
+        else:
+            self._paused_by_system = None
+
+    def _auto_resume(self):
+        i = getattr(self, "_paused_by_system", None)
+        if i is not None and i < len(self.activities):
+            self._start(i)
+            self._update_styles()
+            self._save()
+        self._paused_by_system = None
 
     def _load(self):
         if CONFIG_FILE.exists():
