@@ -67,7 +67,7 @@ class TimeTracker(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="com.timetracker.app")
         self.activities = []
-        self.active_index = None
+        self.active_indices = []
         self.active_start = None
         self.config = dict(DEFAULT_CONFIG)
         self.row_buttons = []
@@ -87,6 +87,7 @@ class TimeTracker(Gtk.Application):
         self._build_window()
         self._schedule_work_events()
         GLib.timeout_add_seconds(1, self._tick)
+        GLib.timeout_add_seconds(30, self._autosave)
         self._watch_system_idle()
 
         action = Gio.SimpleAction.new("toggle-mini", None)
@@ -152,20 +153,22 @@ class TimeTracker(Gtk.Application):
         self._auto_resume()
 
     def _auto_pause(self):
-        if self.active_index is not None:
-            self._paused_by_system = self.active_index
-            self._pause(self.active_index)
+        if self.active_indices:
+            self._paused_by_system = list(self.active_indices)
+            self._pause_all()
             self._update_styles()
             self._save()
         else:
             self._paused_by_system = None
 
     def _auto_resume(self):
-        i = getattr(self, "_paused_by_system", None)
-        if i is not None and i < len(self.activities):
-            self._start(i)
+        indices = getattr(self, "_paused_by_system", None)
+        if indices and all(i < len(self.activities) for i in indices):
+            self._start(indices)
             self._update_styles()
             self._save()
+            names = ", ".join(f'"{self.activities[i]["name"]}"' for i in indices)
+            Notify.Notification.new("Time Tracker", f'Resumed tracking {names}').show()
         self._paused_by_system = None
 
     def _load(self):
@@ -295,9 +298,15 @@ class TimeTracker(Gtk.Application):
             btn = Gtk.Button(label=a["name"])
             btn.add_css_class("flat")
             btn.add_css_class("mini-activity-btn")
-            if i == self.active_index:
+            if i in self.active_indices:
                 btn.add_css_class("active")
             btn.connect("clicked", self._on_click, i)
+
+            click = Gtk.GestureClick()
+            click.set_button(1)
+            click.connect("pressed", self._on_left_click_pressed, i)
+            btn.add_controller(click)
+
             self.mini_activity_box.append(btn)
             self.mini_row_buttons.append(btn)
 
@@ -324,12 +333,17 @@ class TimeTracker(Gtk.Application):
         btn.set_child(box)
         btn.connect("clicked", self._on_click, index)
 
+        left_click = Gtk.GestureClick()
+        left_click.set_button(1)
+        left_click.connect("pressed", self._on_left_click_pressed, index)
+        btn.add_controller(left_click)
+
         right_click = Gtk.GestureClick()
         right_click.set_button(3)
         right_click.connect("pressed", self._on_right_click, index)
         btn.add_controller(right_click)
 
-        if index == self.active_index:
+        if index in self.active_indices:
             btn.add_css_class("active")
 
         row.set_child(btn)
@@ -337,47 +351,76 @@ class TimeTracker(Gtk.Application):
         self.row_time_labels.append(tl)
         return row
 
+    def _on_left_click_pressed(self, gesture, n_press, x, y, index):
+        state = gesture.get_current_event_state()
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            self._on_ctrl_click(index)
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
     def _on_click(self, btn, index):
-        if index == self.active_index:
-            self._pause(index)
+        if index in self.active_indices:
+            self._pause_all()
         else:
-            if self.active_index is not None:
-                self._pause(self.active_index)
-            self._start(index)
+            if self.active_indices:
+                self._pause_all()
+            self._start([index])
         self._update_styles()
         self._save()
 
-    def _start(self, index):
-        self.active_index = index
+    def _on_ctrl_click(self, index):
+        if not self.active_indices:
+            self._start([index])
+        elif index not in self.active_indices:
+            self._commit_active(rebase=True)
+            self.active_indices.append(index)
+        self._update_styles()
+        self._save()
+
+    def _start(self, indices):
+        self.active_indices = list(indices)
         self.active_start = datetime.now()
 
-    def _pause(self, index):
-        if self.active_start is not None:
-            elapsed = int((datetime.now() - self.active_start).total_seconds())
-            self.activities[index]["seconds"] += elapsed
-            if index < len(self.row_time_labels):
-                self.row_time_labels[index].set_text(format_time(self.activities[index]["seconds"]))
-        self.active_index = None
-        self.active_start = None
+    def _commit_active(self, rebase):
+        if self.active_start is not None and self.active_indices:
+            elapsed = (datetime.now() - self.active_start).total_seconds() / len(self.active_indices)
+            for i in self.active_indices:
+                self.activities[i]["seconds"] += int(elapsed)
+                if i < len(self.row_time_labels):
+                    self.row_time_labels[i].set_text(format_time(self.activities[i]["seconds"]))
+        if rebase:
+            self.active_start = datetime.now()
+        else:
+            self.active_indices = []
+            self.active_start = None
+
+    def _pause_all(self):
+        self._commit_active(rebase=False)
+
+    def _autosave(self):
+        if self.active_indices:
+            self._commit_active(rebase=True)
+        self._save()
+        return True
 
     def _update_styles(self):
         for i, btn in enumerate(self.row_buttons):
-            if i == self.active_index:
+            if i in self.active_indices:
                 btn.add_css_class("active")
             else:
                 btn.remove_css_class("active")
         for i, btn in enumerate(self.mini_row_buttons):
-            if i == self.active_index:
+            if i in self.active_indices:
                 btn.add_css_class("active")
             else:
                 btn.remove_css_class("active")
 
     def _tick(self):
-        i = self.active_index
-        if i is not None and self.active_start is not None and i < len(self.row_time_labels):
-            elapsed = int((datetime.now() - self.active_start).total_seconds())
-            total = self.activities[i]["seconds"] + elapsed
-            self.row_time_labels[i].set_text(format_time(total))
+        if self.active_indices and self.active_start is not None:
+            elapsed = (datetime.now() - self.active_start).total_seconds() / len(self.active_indices)
+            for i in self.active_indices:
+                if i < len(self.row_time_labels):
+                    total = self.activities[i]["seconds"] + int(elapsed)
+                    self.row_time_labels[i].set_text(format_time(total))
         return True
 
     def _add_activity(self, *_):
@@ -456,11 +499,11 @@ class TimeTracker(Gtk.Application):
             def on_done(d, result):
                 try:
                     if d.choose_finish(result) == 1:
-                        if self.active_index == index:
-                            self.active_index = None
-                            self.active_start = None
-                        elif self.active_index is not None and self.active_index > index:
-                            self.active_index -= 1
+                        if index in self.active_indices:
+                            self.active_indices.remove(index)
+                            if not self.active_indices:
+                                self.active_start = None
+                        self.active_indices = [i - 1 if i > index else i for i in self.active_indices]
                         del self.activities[index]
                         self._rebuild_list()
                         self._save()
@@ -475,9 +518,9 @@ class TimeTracker(Gtk.Application):
 
     def _edit_time(self, parent_widget, index):
         activity = self.activities[index]
-        if index == self.active_index and self.active_start is not None:
-            elapsed = int((datetime.now() - self.active_start).total_seconds())
-            current = activity["seconds"] + elapsed
+        if index in self.active_indices and self.active_start is not None:
+            elapsed = (datetime.now() - self.active_start).total_seconds() / len(self.active_indices)
+            current = activity["seconds"] + int(elapsed)
         else:
             current = activity["seconds"]
 
@@ -517,10 +560,9 @@ class TimeTracker(Gtk.Application):
             except ValueError:
                 return
             new_secs = max(0, new_secs)
-            if index == self.active_index:
-                self._pause(index)
+            if index in self.active_indices:
+                self._commit_active(rebase=True)
                 self.activities[index]["seconds"] = new_secs
-                self._start(index)
             else:
                 self.activities[index]["seconds"] = new_secs
             self._rebuild_list()
@@ -533,8 +575,8 @@ class TimeTracker(Gtk.Application):
         popover.popup()
 
     def _do_archive(self, *_):
-        if self.active_index is not None:
-            self._pause(self.active_index)
+        if self.active_indices:
+            self._pause_all()
             self._update_styles()
 
         entry = {
