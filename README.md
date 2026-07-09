@@ -25,6 +25,8 @@ make run
 python3 timetracker.py
 ```
 
+Pass `--debug` to log system D-Bus signal activity (lock/unlock/sleep events) to stderr — useful when diagnosing auto-pause issues.
+
 ## Install
 
 ```bash
@@ -40,6 +42,8 @@ Copies the script to `~/.local/bin/timetracker` and registers a `.desktop` entry
 | Start tracking | Click an activity |
 | Pause | Click the active activity again |
 | Switch activity | Click a different activity (pauses current) |
+| Track multiple activities at once | Ctrl+click additional activities |
+| Split tracked time across activities | While tracking, ctrl+click others — time splits evenly, live, across all active activities |
 | Add activity | Click **+ Add activity** |
 | Remove activity | Right-click an activity |
 | Archive day | Click **Archive** |

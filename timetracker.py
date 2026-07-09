@@ -2,8 +2,10 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Notify', '0.7')
 from gi.repository import Gtk, GLib, Notify, Gdk, Pango, Gio
+import argparse
 import json
 import os
+import sys
 from datetime import datetime, date
 from pathlib import Path
 
@@ -65,7 +67,7 @@ def parse_hhmm(t):
 
 
 class TimeTracker(Gtk.Application):
-    def __init__(self):
+    def __init__(self, debug=False):
         super().__init__(application_id="com.timetracker.app")
         self.activities = []
         self.active_indices = []
@@ -80,6 +82,7 @@ class TimeTracker(Gtk.Application):
         self.main_body = None
         self._paused_by_system = None
         self._ctrl_held = False
+        self._debug = debug
 
     def do_activate(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -99,11 +102,18 @@ class TimeTracker(Gtk.Application):
 
         self.window.present()
 
+    def _dbg(self, msg):
+        if not self._debug:
+            return
+        print(f"{datetime.now().isoformat()} {msg}", file=sys.stderr)
+
     def _watch_system_idle(self):
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self._system_bus = bus  # keep a strong ref; avoid GC of the connection
+        self._dbg(f"connected unique_name={bus.get_unique_name()}")
 
         # PrepareForSleep(before: bool) — before=True means going to sleep
-        bus.signal_subscribe(
+        sid = bus.signal_subscribe(
             "org.freedesktop.login1",
             "org.freedesktop.login1.Manager",
             "PrepareForSleep",
@@ -112,6 +122,7 @@ class TimeTracker(Gtk.Application):
             Gio.DBusSignalFlags.NONE,
             self._on_prepare_for_sleep,
         )
+        self._dbg(f"subscribed PrepareForSleep id={sid}")
 
         # Session Lock / Unlock — find our session by uid via ListSessions rather
         # than GetSessionByPID/$XDG_SESSION_ID, both of which can fail to resolve
@@ -134,15 +145,18 @@ class TimeTracker(Gtk.Application):
                 if session_uid == uid:
                     session_path = path
                     break
-        except GLib.Error:
+        except GLib.Error as e:
+            self._dbg(f"ListSessions failed: {e}")
             session_path = None
+
+        self._dbg(f"session_path={session_path}")
 
         if session_path:
             # Some session managers (e.g. Pantheon) never call the Session's
             # Lock()/Unlock() methods, so the Lock/Unlock signals below never
             # fire — they only flip the LockedHint property. Watch both.
             for signal in ("Lock", "Unlock"):
-                bus.signal_subscribe(
+                sid = bus.signal_subscribe(
                     "org.freedesktop.login1",
                     "org.freedesktop.login1.Session",
                     signal,
@@ -151,7 +165,8 @@ class TimeTracker(Gtk.Application):
                     Gio.DBusSignalFlags.NONE,
                     self._on_session_lock if signal == "Lock" else self._on_session_unlock,
                 )
-            bus.signal_subscribe(
+                self._dbg(f"subscribed {signal} id={sid} path={session_path}")
+            sid = bus.signal_subscribe(
                 "org.freedesktop.login1",
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
@@ -160,8 +175,10 @@ class TimeTracker(Gtk.Application):
                 Gio.DBusSignalFlags.NONE,
                 self._on_session_properties_changed,
             )
+            self._dbg(f"subscribed PropertiesChanged id={sid} path={session_path}")
 
     def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params, *_):
+        self._dbg(f"PrepareForSleep fired: {params.print_(True)}")
         going_to_sleep = params.get_child_value(0).get_boolean()
         if going_to_sleep:
             self._auto_pause()
@@ -169,13 +186,16 @@ class TimeTracker(Gtk.Application):
             self._auto_resume()
 
     def _on_session_lock(self, *_):
+        self._dbg("Lock signal fired")
         self._auto_pause()
 
     def _on_session_unlock(self, *_):
+        self._dbg("Unlock signal fired")
         self._auto_resume()
 
     def _on_session_properties_changed(self, _conn, _sender, _path, _iface, _signal, params, *_):
         changed = params.get_child_value(1).unpack()
+        self._dbg(f"PropertiesChanged fired: {changed}")
         if "LockedHint" not in changed:
             return
         if changed["LockedHint"]:
@@ -184,16 +204,20 @@ class TimeTracker(Gtk.Application):
             self._auto_resume()
 
     def _auto_pause(self):
+        self._dbg(f"_auto_pause active_indices={self.active_indices} already_paused={self._paused_by_system is not None}")
+        if self._paused_by_system is not None:
+            return  # already paused by an earlier signal in this lock event — a
+            # duplicate/late Lock or LockedHint delivery must not clobber the
+            # saved indices before _auto_resume gets to use them.
         if self.active_indices:
             self._paused_by_system = list(self.active_indices)
             self._pause_all()
             self._update_styles()
             self._save()
-        else:
-            self._paused_by_system = None
 
     def _auto_resume(self):
         indices = getattr(self, "_paused_by_system", None)
+        self._dbg(f"_auto_resume indices={indices}")
         if indices and all(i < len(self.activities) for i in indices):
             self._start(indices)
             self._update_styles()
@@ -714,5 +738,8 @@ class TimeTracker(Gtk.Application):
 
 
 if __name__ == "__main__":
-    app = TimeTracker()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--debug", action="store_true", help="log system D-Bus signal activity to stderr")
+    args = parser.parse_args()
+    app = TimeTracker(debug=args.debug)
     app.run([])
