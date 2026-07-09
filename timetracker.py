@@ -3,6 +3,7 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Notify', '0.7')
 from gi.repository import Gtk, GLib, Notify, Gdk, Pango, Gio
 import json
+import os
 from datetime import datetime, date
 from pathlib import Path
 
@@ -78,6 +79,7 @@ class TimeTracker(Gtk.Application):
         self.mini_row_buttons = []
         self.main_body = None
         self._paused_by_system = None
+        self._ctrl_held = False
 
     def do_activate(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -111,23 +113,34 @@ class TimeTracker(Gtk.Application):
             self._on_prepare_for_sleep,
         )
 
-        # Session Lock / Unlock
+        # Session Lock / Unlock — find our session by uid via ListSessions rather
+        # than GetSessionByPID/$XDG_SESSION_ID, both of which can fail to resolve
+        # depending on how the process was launched (app launcher, terminal, etc).
+        session_path = None
         try:
-            session_path = bus.call_sync(
+            sessions = bus.call_sync(
                 "org.freedesktop.login1",
                 "/org/freedesktop/login1",
                 "org.freedesktop.login1.Manager",
-                "GetSessionByPID",
-                GLib.Variant("(u)", (GLib.get_monotonic_time() and __import__("os").getpid(),)),
-                GLib.VariantType("(o)"),
+                "ListSessions",
+                None,
+                GLib.VariantType("(a(susso))"),
                 Gio.DBusCallFlags.NONE,
                 -1,
                 None,
-            ).get_child_value(0).get_string()
-        except Exception:
+            ).get_child_value(0).unpack()
+            uid = os.getuid()
+            for _sid, session_uid, _user, _seat, path in sessions:
+                if session_uid == uid:
+                    session_path = path
+                    break
+        except GLib.Error:
             session_path = None
 
         if session_path:
+            # Some session managers (e.g. Pantheon) never call the Session's
+            # Lock()/Unlock() methods, so the Lock/Unlock signals below never
+            # fire — they only flip the LockedHint property. Watch both.
             for signal in ("Lock", "Unlock"):
                 bus.signal_subscribe(
                     "org.freedesktop.login1",
@@ -138,6 +151,15 @@ class TimeTracker(Gtk.Application):
                     Gio.DBusSignalFlags.NONE,
                     self._on_session_lock if signal == "Lock" else self._on_session_unlock,
                 )
+            bus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                session_path,
+                "org.freedesktop.login1.Session",
+                Gio.DBusSignalFlags.NONE,
+                self._on_session_properties_changed,
+            )
 
     def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params, *_):
         going_to_sleep = params.get_child_value(0).get_boolean()
@@ -151,6 +173,15 @@ class TimeTracker(Gtk.Application):
 
     def _on_session_unlock(self, *_):
         self._auto_resume()
+
+    def _on_session_properties_changed(self, _conn, _sender, _path, _iface, _signal, params, *_):
+        changed = params.get_child_value(1).unpack()
+        if "LockedHint" not in changed:
+            return
+        if changed["LockedHint"]:
+            self._auto_pause()
+        else:
+            self._auto_resume()
 
     def _auto_pause(self):
         if self.active_indices:
@@ -189,6 +220,11 @@ class TimeTracker(Gtk.Application):
         self.window.set_title("Time Tracker")
         self.window.set_default_size(240, -1)
         self.window.set_resizable(False)
+
+        key_controller = Gtk.EventControllerKey()
+        key_controller.connect("key-pressed", self._on_key_pressed)
+        key_controller.connect("key-released", self._on_key_released)
+        self.window.add_controller(key_controller)
 
         # Normal header bar
         header = Gtk.HeaderBar()
@@ -302,11 +338,6 @@ class TimeTracker(Gtk.Application):
                 btn.add_css_class("active")
             btn.connect("clicked", self._on_click, i)
 
-            click = Gtk.GestureClick()
-            click.set_button(1)
-            click.connect("pressed", self._on_left_click_pressed, i)
-            btn.add_controller(click)
-
             self.mini_activity_box.append(btn)
             self.mini_row_buttons.append(btn)
 
@@ -333,11 +364,6 @@ class TimeTracker(Gtk.Application):
         btn.set_child(box)
         btn.connect("clicked", self._on_click, index)
 
-        left_click = Gtk.GestureClick()
-        left_click.set_button(1)
-        left_click.connect("pressed", self._on_left_click_pressed, index)
-        btn.add_controller(left_click)
-
         right_click = Gtk.GestureClick()
         right_click.set_button(3)
         right_click.connect("pressed", self._on_right_click, index)
@@ -351,13 +377,20 @@ class TimeTracker(Gtk.Application):
         self.row_time_labels.append(tl)
         return row
 
-    def _on_left_click_pressed(self, gesture, n_press, x, y, index):
-        state = gesture.get_current_event_state()
-        if state & Gdk.ModifierType.CONTROL_MASK:
-            self._on_ctrl_click(index)
-            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+    def _on_key_pressed(self, controller, keyval, keycode, state):
+        if keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R):
+            self._ctrl_held = True
+        return False
+
+    def _on_key_released(self, controller, keyval, keycode, state):
+        if keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R):
+            self._ctrl_held = False
+        return False
 
     def _on_click(self, btn, index):
+        if self._ctrl_held:
+            self._on_ctrl_click(index)
+            return
         if index in self.active_indices:
             self._pause_all()
         else:
